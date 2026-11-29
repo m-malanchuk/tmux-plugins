@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+import argparse
+import contextlib
+import copy
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parent
+STATE = Path(os.environ.get("TSW_STATE", Path(os.environ.get("XDG_STATE_HOME",
+             Path.home() / ".local/state")) / "tsw/state.json"))
+PRESETS = Path(os.environ.get("TSW_PRESETS", Path(os.environ.get("XDG_CONFIG_HOME",
+               Path.home() / ".config")) / "tsw/presets.toml"))
+SEP = "\x1f"
+POLL_INTERVAL = "15"
+
+
+def tmux(*args, optional=False):
+    result = subprocess.run(["tmux", *args], text=True, capture_output=True)
+    if result.returncode:
+        if optional:
+            return ""
+        raise ValueError(f"tmux {args[0]} failed")
+    return result.stdout.rstrip("\n")
+
+
+@contextlib.contextmanager
+def store(write=True):
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(STATE.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if STATE.exists():
+            data = json.loads(STATE.read_text())
+        else:
+            data = {"sessions": {}, "commands": {}, "deleted": [], "server": ""}
+        previous = copy.deepcopy(data) if write else None
+        yield data
+        if write and data != previous:
+            save(data)
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False) as file:
+        try:
+            json.dump(data, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(file.name, STATE)
+        finally:
+            Path(file.name).unlink(missing_ok=True)
+
+
+def records(command, fields, *args, optional=False):
+    template = SEP.join(f"#{{{field}}}" for field in fields)
+    for line in tmux(command, *args, "-F", template, optional=optional).split("\n"):
+        if line:
+            values = line.split(SEP)
+            if len(values) != len(fields):
+                raise ValueError("tmux returned an unsupported session, window, or pane name")
+            yield values
+
+
+def live_sessions():
+    return dict(records("list-sessions", ("session_name", "session_id"), optional=True))
+
+
+def server_id():
+    return tmux("display-message", "-p", "#{pid}:#{start_time}", optional=True)
+
+
+def terminal_groups(pid):
+    try:
+        # The command name may contain spaces or parentheses.
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        shell_group, foreground_group = int(fields[2]), int(fields[5])
+    except (OSError, IndexError, ValueError):
+        return None
+    if foreground_group > 0:
+        return shell_group, foreground_group
+    return None
+
+
+def reconcile_command(data, pane_id, pid, dead):
+    command = data["commands"].get(pane_id)
+    if not command:
+        return
+    if dead == "1":
+        data["commands"].pop(pane_id, None)
+        return
+    groups = terminal_groups(pid)
+    if groups is None:
+        return
+    shell_group, foreground_group = groups
+    if shell_group != foreground_group:
+        command["foreground_seen"] = True
+    elif command.get("foreground_seen"):
+        # zsh owns the terminal again. A missed precmd must not leave old work active.
+        data["commands"].pop(pane_id, None)
+
+
+def sync(data, *, reconcile=False):
+    sessions = live_sessions()
+    old_names = data.get("live_names", {})
+    for name, session_id in sessions.items():
+        old_name = old_names.get(session_id)
+        if old_name and old_name != name and old_name not in sessions:
+            data["sessions"].pop(old_name, None)
+    data["live_names"] = {sid: name for name, sid in sessions.items()}
+    live_panes = set()
+    for name, session_id in sessions.items():
+        if name in data["deleted"]:
+            data["deleted"].remove(name)
+        windows = []
+        fields = ("window_index", "window_name", "window_layout", "window_active")
+        for index, name_window, layout, active in records("list-windows", fields, "-t", session_id):
+            panes = []
+            fields = ("pane_id", "pane_current_path", "pane_active", "pane_pid", "pane_dead")
+            for pane_id, cwd, focused, pid, dead in records(
+                    "list-panes", fields, "-t", f"{session_id}:{index}"):
+                live_panes.add(pane_id)
+                if reconcile:
+                    reconcile_command(data, pane_id, pid, dead)
+                command = data["commands"].get(pane_id)
+                panes.append({"cwd": cwd, "active": focused == "1", "command": command})
+            windows.append({"index": index, "name": name_window, "layout": layout,
+                            "active": active == "1", "panes": panes})
+        data["sessions"][name] = {"state": "active", "windows": windows}
+    data["commands"] = {pane: command for pane, command in data["commands"].items()
+                        if pane in live_panes}
+    return sessions
+
+
+def pane_launch(pane):
+    command = pane.get("command")
+    cwd = (command.get("cwd") if command else None) or pane.get("cwd") or str(Path.home())
+    if not Path(cwd).is_dir():
+        print("tsw: saved directory is missing; opening a shell in your home directory", file=sys.stderr)
+        return ["-c", str(Path.home())], []
+    if not command:
+        return ["-c", cwd], []
+    # Keep the saved invocation out of tmux command arguments.
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, prefix="replay-", delete=False) as replay:
+        if "text" in command:
+            replay.write(command["text"])
+        else:
+            json.dump(command, replay)
+    if "text" in command:
+        return ["-c", cwd, "-e", f"TSW_REPLAY={replay.name}"], ["/usr/bin/env", "zsh"]
+    return ["-c", cwd], [str(ROOT / "tsw"), "_replay", replay.name]
+
+
+def restore(data, name, session, destination=None):
+    windows = session["windows"]
+    if not windows:
+        raise ValueError(f"session {name!r} has no windows")
+    if name in live_sessions():
+        raise ValueError(f"session {name!r} is already open")
+    first_index = None
+    selected = None
+    session_id = destination
+    for window in windows:
+        first, *remaining = window["panes"]
+        options, shell = pane_launch(first)
+        if session_id is None:
+            fmt = "#{session_id}" + SEP + "#{window_index}" + SEP + "#{pane_id}"
+            session_id, first_index, pane_id = tmux(
+                "new-session", "-d", "-s", name, "-n", window["name"],
+                "-P", "-F", fmt, *options, *shell).split(SEP)
+            index = window.get("index", first_index)
+            if index != first_index:
+                tmux("move-window", "-s", f"{session_id}:{first_index}", "-t", f"{session_id}:{index}")
+        else:
+            index = window.get("index")
+            target = f"{session_id}:{index or ''}"
+            index, pane_id = tmux("new-window", "-d", "-t", target, "-n", window["name"],
+                                  "-P", "-F", "#{window_index}" + SEP + "#{pane_id}",
+                                  *options, *shell).split(SEP)
+        target = f"{session_id}:{index}"
+        if shell:
+            data["commands"][pane_id] = {**first["command"], "foreground_seen": False}
+        focused = pane_id if first.get("active") else None
+        for pane in remaining:
+            options, shell = pane_launch(pane)
+            pane_id = tmux("split-window", "-d", "-t", target, "-P", "-F", "#{pane_id}",
+                           *options, *shell)
+            if shell:
+                data["commands"][pane_id] = {**pane["command"], "foreground_seen": False}
+            if pane.get("active"):
+                focused = pane_id
+        if window.get("layout"):
+            tmux("select-layout", "-t", target, window["layout"])
+        if focused:
+            tmux("select-pane", "-t", focused)
+        if window.get("active"):
+            selected = target
+    if selected:
+        tmux("select-window", "-t", selected)
+
+
+def configuration():
+    if not PRESETS.exists():
+        return {}
+    with PRESETS.open("rb") as file:
+        return tomllib.load(file)
+
+
+def presets():
+    return configuration().get("presets", {})
+
+
+def preset_session(preset):
+    windows = []
+    for window in preset["windows"]:
+        cwd = str(Path(window.get("cwd", "~")).expanduser())
+        if not Path(cwd).is_absolute():
+            raise ValueError("preset directories must be absolute or start with ~")
+        command = window.get("command")
+        if isinstance(command, list):
+            if not command or not all(isinstance(arg, str) for arg in command) or not command[0]:
+                raise ValueError("preset command must contain an executable followed by arguments")
+            invocation = {"cwd": cwd, "argv": command}
+        elif isinstance(command, str):
+            if not command.strip():
+                raise ValueError("preset command must not be blank")
+            invocation = {"cwd": cwd, "script": command}
+        elif command is None:
+            invocation = None
+        else:
+            raise ValueError("preset command must be an array or a POSIX shell script")
+        windows.append({"name": window["name"], "panes": [
+            {"cwd": cwd, "command": invocation}]})
+    return {"state": "active", "windows": windows}
+
+
+def bootstrap(data):
+    server = server_id()
+    if server == data["server"]:
+        sync(data)
+        return
+    data["server"] = server
+    data["commands"] = {}
+    data["live_names"] = {}
+    pending = {name: session for name, session in data["sessions"].items()
+               if session["state"] == "active"}
+    for key, preset in presets().items():
+        name = preset.get("session", key)
+        if preset.get("autostart") and name not in data["sessions"] and name not in data["deleted"]:
+            pending[name] = preset_session(preset)
+    live = live_sessions()
+    for name, session in pending.items():
+        if name not in live:
+            restore(data, name, session)
+            data["sessions"][name] = session
+    sync(data)
+
+
+def current_session():
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        raise ValueError("specify a session name when running outside a tmux pane")
+    return tmux("display-message", "-p", "-t", pane, "#{session_name}")
+
+
+def targets(args, names):
+    if args.all:
+        return list(names)
+    if getattr(args, "others", False):
+        current = current_session()
+        return [name for name in names if name != current]
+    name = args.name or current_session()
+    if name not in names:
+        raise ValueError(f"session {name!r} is unavailable for this operation")
+    return [name]
+
+
+def resume_mode(args):
+    mode = args.mode or configuration().get("settings", {}).get("resume_mode", "auto")
+    if mode == "auto":
+        return "current" if os.environ.get("TMUX_PANE") and not args.all else "new"
+    if mode not in ("current", "new"):
+        raise ValueError("resume_mode must be auto, current, or new")
+    if mode == "current" and args.all:
+        raise ValueError("resume --all requires --mode new")
+    return mode
+
+
+def empty_destination(data):
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        raise ValueError("--mode current requires a shell inside tmux")
+    fields = ("session_id", "session_name", "window_id", "window_index",
+              "session_windows", "window_panes", "pane_dead", "window_linked_sessions")
+    template = SEP.join(f"#{{{field}}}" for field in fields)
+    values = tmux("display-message", "-p", "-t", pane, template).split(SEP)
+    session_id, name, window_id, index, windows, panes, dead, links = values
+    if (windows != "1" or panes != "1" or dead != "0" or
+            links not in ("", "1") or pane in data["commands"]):
+        raise ValueError("use a new session with one idle shell, or pass --mode new")
+    return session_id, name, window_id, index
+
+
+def resume_into_current(data, name):
+    session_id, old_name, placeholder, original_index = empty_destination(data)
+    if name in live_sessions():
+        raise ValueError(f"session {name!r} is already open")
+    session = data["sessions"][name]
+    occupied = [int(window["index"]) for window in session["windows"] if "index" in window]
+    spare_index = max([int(original_index), *occupied]) + 1
+    tmux("move-window", "-s", placeholder, "-t", f"{session_id}:{spare_index}")
+    restore(data, name, session, destination=session_id)
+    tmux("rename-session", "-t", session_id, name)
+    data["sessions"].pop(old_name, None)
+    data.setdefault("live_names", {})[session_id] = name
+    session["state"] = "active"
+    return placeholder
+
+
+def execute(invocation):
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        raise ValueError("run must be called from inside a tmux pane")
+    identity = server_id()
+    with store() as data:
+        if not identity or data["server"] != identity:
+            raise ValueError("the tsw plugin is not initialized on this tmux server")
+        data["commands"][pane] = invocation
+        sync(data)
+
+    try:
+        if "argv" in invocation:
+            result = subprocess.run(invocation["argv"])
+        else:
+            with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, prefix="script-") as script:
+                script.write(invocation["script"])
+                script.flush()
+                result = subprocess.run(["/bin/sh", script.name])
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    except KeyboardInterrupt:
+        return 130
+    except OSError as error:
+        print(f"tsw: could not start command ({error.strerror})", file=sys.stderr)
+        return 127 if isinstance(error, FileNotFoundError) else 126
+    finally:
+        with store() as data:
+            if data["server"] == identity:
+                data["commands"].pop(pane, None)
+                sync(data)
+
+
+def replay_command(path):
+    with path.open() as file:
+        invocation = json.load(file)
+    path.unlink()
+    execute(invocation)
+    shell = tmux("show-options", "-gv", "default-shell") or "/bin/sh"
+    os.execv(shell, [f"-{Path(shell).name}"])
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Save and restore tmux workflows.")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list", help="list saved sessions")
+    for action in ("pause", "resume"):
+        sub = commands.add_parser(action)
+        group = sub.add_mutually_exclusive_group()
+        group.add_argument("name", nargs="?")
+        group.add_argument("--all", action="store_true")
+        if action == "pause":
+            group.add_argument("--others", action="store_true")
+        else:
+            sub.add_argument("--mode", choices=("current", "new"),
+                             help="replace the current empty session or create a separate one")
+    commands.add_parser("start").add_argument("--preset", required=True)
+    run = commands.add_parser("run", help="run and track a foreground program in any shell")
+    run.add_argument("argv", nargs=argparse.REMAINDER, metavar="COMMAND")
+    commands.add_parser("_replay").add_argument("path", type=Path)
+    for action in ("_bootstrap", "_snapshot", "_install", "_poll"):
+        commands.add_parser(action)
+    for action in ("_close", "_pause"):
+        commands.add_parser(action).add_argument("session_id")
+    event = commands.add_parser("_event")
+    event.add_argument("kind", choices=("start", "finish", "cwd"))
+    event.add_argument("pane")
+    event.add_argument("cwd")
+    args = parser.parse_args()
+
+    if args.action == "run":
+        argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        if not argv:
+            run.error("provide an executable and its arguments after --")
+        return execute({"cwd": os.getcwd(), "argv": argv})
+    if args.action == "_replay":
+        replay_command(args.path)
+        return
+    if args.action == "_install":
+        install()
+        return
+    if args.action == "_poll":
+        poll()
+        return
+    placeholder = None
+    with store(write=args.action != "list") as data:
+        if args.action == "list":
+            live = live_sessions()
+            for name, session in sorted(data["sessions"].items()):
+                print(f"{name}\t{session['state']}\t{len(session['windows'])} window(s)"
+                      f"{' (open)' if name in live else ''}")
+        elif args.action == "_bootstrap":
+            bootstrap(data)
+        elif args.action == "_snapshot":
+            if data["server"] == server_id():
+                sync(data)
+        elif args.action == "_event":
+            if data["server"] != server_id():
+                return
+            if args.kind == "start":
+                command = sys.stdin.read()
+                if command.strip():
+                    data["commands"][args.pane] = {"text": command, "cwd": args.cwd}
+            elif args.kind == "finish":
+                data["commands"].pop(args.pane, None)
+            sync(data)
+        elif args.action == "resume":
+            paused = {name for name, session in data["sessions"].items()
+                      if session["state"] == "paused"}
+            mode = resume_mode(args)
+            for name in sorted(targets(args, paused)):
+                if mode == "current":
+                    placeholder = resume_into_current(data, name)
+                else:
+                    restore(data, name, data["sessions"][name])
+                    data["sessions"][name]["state"] = "active"
+        elif args.action == "start":
+            available = presets()
+            if args.preset not in available:
+                raise ValueError(f"unknown preset {args.preset!r}")
+            preset = available[args.preset]
+            name = preset.get("session", args.preset)
+            session = preset_session(preset)
+            restore(data, name, session)
+            data["sessions"][name] = session
+            if name in data["deleted"]:
+                data["deleted"].remove(name)
+        elif args.action in ("pause", "_pause", "_close"):
+            live = sync(data)
+            if args.action == "pause":
+                selected = targets(args, live)
+            else:
+                selected = [name for name, sid in live.items() if sid == args.session_id]
+                if not selected:
+                    raise ValueError("the selected session is no longer open")
+            for name in selected:
+                if args.action == "_close":
+                    del data["sessions"][name]
+                    data["deleted"].append(name)
+                else:
+                    data["sessions"][name]["state"] = "paused"
+            save(data)
+            if selected:
+                close_commands = []
+                for name in selected:
+                    close_commands.extend(("kill-session", "-t", live[name], ";"))
+                tmux(*close_commands[:-1])
+    if placeholder:
+        tmux("kill-window", "-t", placeholder)
+
+
+def schedule_poll():
+    command = f"{shlex.quote(str(ROOT / 'tsw'))} _poll"
+    tmux("run-shell", "-b", "-d", POLL_INTERVAL, command)
+
+
+def poll():
+    server = server_id()
+    if not server:
+        return
+    try:
+        with store() as data:
+            if data["server"] == server:
+                sync(data, reconcile=True)
+    finally:
+        if server_id() == server:
+            schedule_poll()
+
+
+def install():
+    entry = shlex.quote(str(ROOT / "tsw"))
+    for name, value in (("TSW_BIN", str(ROOT / "tsw")), ("TSW_STATE", str(STATE)),
+                        ("TSW_PRESETS", str(PRESETS))):
+        tmux("set-environment", "-g", name, value)
+    tmux("set-option", "-g", "detach-on-destroy", "off")
+    if not tmux("show-options", "-gqv", "@tsw-poll"):
+        schedule_poll()
+        tmux("set-option", "-g", "@tsw-poll", "on")
+    tmux("set-hook", "-g", "client-attached[7390]",
+         f'run-shell -b "{entry} _bootstrap"')
+    for hook in ("session-created", "session-renamed", "after-new-window",
+                 "window-unlinked", "after-split-window", "after-kill-pane",
+                 "after-select-window", "after-select-pane", "after-select-layout",
+                 "window-renamed", "window-layout-changed"):
+        tmux("set-hook", "-g", f"{hook}[7390]", f'run-shell -b "{entry} _snapshot"')
+    tmux("bind-key", "P", "confirm-before", "-p", "Pause this session? (y/n)",
+         f'run-shell -b "{entry} _pause \'#{{session_id}}\'"')
+    tmux("bind-key", ",", "confirm-before", "-p", "Kill this session? (y/n)",
+         f'run-shell -b "{entry} _close \'#{{session_id}}\'"')
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        print(f"tsw: {error}", file=sys.stderr)
+        sys.exit(1)

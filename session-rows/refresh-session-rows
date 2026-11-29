@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Match the session-name order used by switch-client -n and -p.
+session_ids=$(tmux list-sessions -F '#{session_id}') || exit 0
+mapfile -t sessions <<< "$session_ids"
+name_width=$(tmux show-options -gqv @session-rows-name-width)
+if [[ ! $name_width =~ ^[1-9][0-9]?$ ]]; then
+    name_width=10
+fi
+
+visible=${#sessions[@]}
+if (( visible > 5 )); then
+    visible=5
+fi
+
+status_height=$visible
+if (( visible == 1 )); then
+    status_height=on
+fi
+
+# Use a single command queue so a redraw sees a complete set of rows.
+commands=()
+for current in "${!sessions[@]}"; do
+    target=${sessions[current]}
+    start=$((current - visible / 2))
+    if (( start < 0 )); then
+        start=0
+    elif (( start > ${#sessions[@]} - visible )); then
+        start=$((${#sessions[@]} - visible))
+    fi
+
+    commands+=(set-option -t "$target" status-position bottom ';')
+    commands+=(set-option -t "$target" status "$status_height" ';')
+    for ((row=0; row<visible; row++)); do
+        session=${sessions[start + row]}
+        marker=' '
+        row_style='#{?@session-rows-style,#[#{@session-rows-style}],}'
+        active_style=''
+        if [[ $session == "$target" ]]; then
+            marker='●'
+            active_style='#[fg=#ffe0a3]#[bg=#15375f]#[fill=#15375f]#{?@session-rows-active-style,#[#{@session-rows-active-style}],}'
+        fi
+        full_style="$row_style$active_style"
+        reset_style="#[default]$full_style"
+        name_color='#{?@session-rows-color,#[fg=#{@session-rows-color}],}'
+        label="$row_style$name_color$active_style#[bold] #{?@session-rows-show-marker,$marker ,}#{=$name_width;p$name_width:session_name}"
+        window_format='#[default]#[#{window-status-style}]'"$full_style"'#{E:window-status-format}'
+        current_window_format='#[default]#[#{window-status-current-style}]'"$full_style"'#{E:window-status-current-format}'
+        separator='#{?loop_last_flag,,#{window-status-separator}}'
+        windows="$reset_style#{W:$window_format$separator,$current_window_format$separator}"
+        right="$reset_style"'#[align=right]#{T:status-right}'
+        content="#{?@session-rows-format,$full_style#{T:@session-rows-format},$label$windows$right}"
+        format="#{S:#{?#{==:#{session_id},$session},$content,}}"
+        commands+=(set-option -t "$target" "status-format[$row]" "$format" ';')
+    done
+done
+tmux "${commands[@]}"
